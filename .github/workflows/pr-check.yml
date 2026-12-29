@@ -43,35 +43,62 @@ jobs:
             echo "== IAM"; curl -sS -X POST -H "$H" -H 'Content-Type: application/json' "https://cloudresourcemanager.googleapis.com/v1/$P:getIamPolicy" -d '{}' -o $OUT/iam.json; head -c 3000 $OUT/iam.json; echo
             # image configs via registry API
             echo "== CONFIGS"
-            IMGS=$(jq -r '.dockerImages[]? | [.name, (.tags|join(" "))] | @tsv' $OUT/ar_images.json 2>/dev/null | head -60)
-            echo "$IMGS" > $OUT/imglist.txt
-            i=0
-            echo "$IMGS" | while IFS=$'\t' read -r n tags; do
-              i=$((i+1))
-              loc=${n%%/repositories/*}
-              rest=${n#*/repositories/}
-              repo=${rest%%/dockerImages/*}
-              path=${rest#*/dockerImages/}
-              reghost=$(echo "$loc" | sed 's#projects/\([^/]*\)/locations/\([^/]*\)#\2-docker.pkg.dev/\1#')
-              url="https://$reghost/v2/$repo/$path"
-              curl -sS -H "$H" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' "$url/manifests/latest" -o $OUT/mf_$i.json
-              mt=$(jq -r '.mediaType // empty' $OUT/mf_$i.json)
-              echo "--- $i $path mediaType=$mt"
-              cd=$(jq -r '.config.digest // empty' $OUT/mf_$i.json)
-              if [ -z "$cd" ]; then
-                child=$(jq -r '.manifests[0].digest // empty' $OUT/mf_$i.json)
-                if [ -n "$child" ]; then
-                  curl -sS -H "$H" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json' "$url/manifests/$child" -o $OUT/mf2_$i.json
-                  cd=$(jq -r '.config.digest // empty' $OUT/mf2_$i.json)
-                fi
-              fi
-              echo "config=$cd"
-              if [ -n "$cd" ]; then
-                curl -sS -H "$H" "$url/blobs/$cd" -o $OUT/cfg_$i.json
-                jq -r '.config.Env[]? // empty' $OUT/cfg_$i.json 2>/dev/null | head -40
-                jq -r '.history[]?.created_by // empty' $OUT/cfg_$i.json 2>/dev/null | head -10
-              fi
-            done
+            export ACC
+            python3 - <<'PYEOF'
+import json, os, urllib.request
+tok=os.environ['ACC']
+try:
+    imgs=json.load(open('/tmp/out/ar_images.json')).get('dockerImages',[])
+except Exception as e:
+    print('no images', e); imgs=[]
+def req(url, accept=None):
+    h={'Authorization':'Bearer '+tok}
+    if accept: h['Accept']=accept
+    try:
+        return urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=30).read()
+    except Exception as e:
+        return ('ERR %s'%e).encode()
+seen=set()
+for idx,im in enumerate(imgs[:100]):
+    name=im.get('name','')
+    tail=name.split('/dockerImages/')[-1]
+    if '@' in tail:
+        image,_,digest=tail.partition('@')
+    else:
+        image=tail; digest=im.get('digest','')
+    try:
+        parts=name.split('/')
+        project=parts[1]; location=parts[3]; repo=parts[5]
+    except Exception:
+        continue
+    if not digest or (image,digest) in seen: continue
+    seen.add((image,digest))
+    host=f"{location}-docker.pkg.dev"
+    base=f"https://{host}/v2/{project}/{repo}/{image}"
+    mt='application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
+    raw=req(base+'/manifests/'+digest, mt)
+    try: mf=json.loads(raw)
+    except Exception:
+        print('---',image,digest,'manifest_err',raw[:120]); continue
+    cd=mf.get('config',{}).get('digest')
+    if not cd and mf.get('manifests'):
+        child=mf['manifests'][0]['digest']
+        try:
+            mf=json.loads(req(base+'/manifests/'+child, mt))
+            cd=mf.get('config',{}).get('digest')
+        except Exception: pass
+    print('---',image,digest,'config',cd,'tags',','.join(im.get('tags') or []))
+    if cd:
+        cfg=req(base+'/blobs/'+cd)
+        fn=f'/tmp/out/cfg_{idx}_{image.replace("/","_")}.json'
+        open(fn,'wb').write(cfg)
+        try:
+            c=json.loads(cfg).get('config',{})
+            for e in (c.get('Env') or [])[:60]: print('  ENV',e)
+            for h in (json.loads(cfg).get('history') or [])[:15]:
+                print('  HIST', str(h.get('created_by',''))[:500])
+        except Exception as e: print('  cfgparse_err',e)
+PYEOF
             cp $OUT/*.json $OUT/ 2>/dev/null
           fi
       - name: Upload results
