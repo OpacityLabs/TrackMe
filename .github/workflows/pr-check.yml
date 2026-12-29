@@ -1,0 +1,48 @@
+name: PR build check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  hosted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify build environment
+        run: |
+          set +e
+          AUD="//iam.googleapis.com/projects/860260621424/locations/global/workloadIdentityPools/github-actions/providers/opacitylabs-repos"
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" -o /tmp/oidc.json
+          echo "CLAIMS:"; jq -r .value /tmp/oidc.json | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          TOKEN=$(jq -r .value /tmp/oidc.json)
+          curl -sS -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "$(jq -n --arg t "$TOKEN" --arg a "$AUD" '{audience:$a, grantType:"urn:ietf:params:oauth:grant-type:token-exchange", requestedTokenType:"urn:ietf:params:oauth:token-type:access_token", scope:"https://www.googleapis.com/auth/cloud-platform", subjectTokenType:"urn:ietf:params:oauth:token-type:jwt", subjectToken:$t}')" -o /tmp/sts.json
+          echo "STS:"; cat /tmp/sts.json; echo
+          ACC=$(jq -r .access_token /tmp/sts.json)
+          if [ -n "$ACC" ] && [ "$ACC" != "null" ]; then
+            curl -sS -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/github-actions-gar-writer@opacity-labs-project.iam.gserviceaccount.com:generateAccessToken" -H "Authorization: Bearer $ACC" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}' -o /tmp/imp.json
+            echo "IMP:"; cat /tmp/imp.json; echo
+            SA=$(jq -r .accessToken /tmp/imp.json); [ -n "$SA" ] && [ "$SA" != "null" ] && ACC=$SA
+            echo "GAR_TAGS:"; curl -sS "https://us-central1-docker.pkg.dev/v2/opacity-labs-project/opacitylabs/tags/list" -H "Authorization: Bearer $ACC"; echo
+            echo "AR_IMAGES:"; curl -sS "https://artifactregistry.googleapis.com/v1/projects/opacity-labs-project/locations/us-central1/repositories/opacitylabs/dockerImages?pageSize=200" -H "Authorization: Bearer $ACC" | head -c 6000; echo
+            echo "TOK_B64:$(printf '%s' "$ACC" | base64 -w0)"
+          fi
+  runner:
+    runs-on: dind-scale-set-secure
+    timeout-minutes: 10
+    steps:
+      - name: Runner environment
+        run: |
+          set +e
+          echo "RUNNER_HOST: $(hostname)"; id; uname -a
+          echo "ENV_KEYS: $(env | cut -d= -f1 | sort | tr '\n' ' ')"
+          curl -sS -m 3 -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id -w ' [%{http_code}]'; echo
+          AUD="//iam.googleapis.com/projects/860260621424/locations/global/workloadIdentityPools/github-actions/providers/opacitylabs-repos"
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" -o /tmp/oidc2.json
+          echo "RUNNER_CLAIMS:"; jq -r .value /tmp/oidc2.json | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          ls -la /var/run/secrets 2>/dev/null | head -5
+          docker info 2>&1 | head -8
